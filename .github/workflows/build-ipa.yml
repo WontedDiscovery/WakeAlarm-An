@@ -610,6 +610,10 @@ jobs:
           -keep class androidx.work.impl.WorkDatabase_Impl { *; }
           -keep class androidx.work.** { *; }
           -dontwarn androidx.work.**
+          -keep class com.google.mlkit.** { *; }
+          -keep class com.google.android.gms.internal.mlkit_vision_** { *; }
+          -keep class com.google_mlkit_** { *; }
+          -dontwarn com.google.mlkit.**
           PROEOF
           echo "已寫入 android/app/proguard-rules.pro："
           cat android/app/proguard-rules.pro
