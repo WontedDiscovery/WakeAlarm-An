@@ -183,6 +183,11 @@ jobs:
           sudo apt-get update && sudo apt-get install -y ffmpeg
           mkdir -p android/app/src/main/res/raw
           ffmpeg -y -i ios_native/shinji_scream.caf -vn -ar 44100 -ac 2 -b:a 192k android/app/src/main/res/raw/shinji_scream.mp3
+          # release 版會壓縮資源；程式是用名稱找鈴聲，要明確保留，不然會被刪掉而改播預設鈴聲
+          cat > android/app/src/main/res/raw/keep.xml <<'XMLEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources xmlns:tools="http://schemas.android.com/tools" tools:keep="@raw/shinji_scream" />
+          XMLEOF
 
       - name: 替換 App 圖示與 5 色動態圖示（assets/icons/）
         run: |
@@ -301,6 +306,14 @@ jobs:
                       </intent-filter>
                   </activity-alias>
 
+                  <receiver
+                      android:name=".AlarmReceiver"
+                      android:exported="false">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                      </intent-filter>
+                  </receiver>
                   <provider
                       android:name=".CrashProvider"
                       android:authorities="${applicationId}.crashlog"
@@ -336,9 +349,6 @@ jobs:
           import android.content.ComponentName
           import android.content.Context
           import android.content.Intent
-          import android.media.AudioAttributes
-          import android.media.MediaPlayer
-          import android.media.RingtoneManager
           import android.net.Uri
           import android.os.Handler
           import android.os.Looper
@@ -357,7 +367,6 @@ jobs:
                   @Volatile var guardOn = false
                   @Volatile var visible = false
                   private var appCtx: Context? = null
-                  private var player: MediaPlayer? = null
                   private val handler = Handler(Looper.getMainLooper())
                   private val bringBack = object : Runnable {
                       override fun run() {
@@ -401,42 +410,6 @@ jobs:
                   }
               }
 
-              private fun startGuardSound(scream: Boolean) {
-                  stopGuardSound()
-                  try {
-                      val ctx = applicationContext
-                      val rawId = if (scream) ctx.resources.getIdentifier("shinji_scream", "raw", ctx.packageName) else 0
-                      val uri: Uri = if (rawId != 0) {
-                          Uri.parse("android.resource://${ctx.packageName}/$rawId")
-                      } else {
-                          RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                              ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                      }
-                      val mp = MediaPlayer()
-                      mp.setAudioAttributes(
-                          AudioAttributes.Builder()
-                              .setUsage(AudioAttributes.USAGE_ALARM)
-                              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                              .build()
-                      )
-                      mp.setDataSource(ctx, uri)
-                      mp.isLooping = true
-                      mp.prepare()
-                      mp.start()
-                      player = mp
-                  } catch (e: Exception) {
-                  }
-              }
-
-              private fun stopGuardSound() {
-                  try {
-                      player?.stop()
-                  } catch (e: Exception) {
-                  }
-                  player?.release()
-                  player = null
-              }
-
               private fun openSettings(action: String) {
                   try {
                       startActivity(Intent(action, Uri.parse("package:$packageName")))
@@ -471,13 +444,33 @@ jobs:
                               "start" -> {
                                   appCtx = applicationContext
                                   guardOn = true
-                                  startGuardSound(call.argument<Boolean>("scream") == true)
+                                  AlarmSound.start(this, call.argument<Boolean>("scream") == true)
                                   result.success(null)
                               }
                               "stop" -> {
                                   guardOn = false
                                   handler.removeCallbacks(bringBack)
-                                  stopGuardSound()
+                                  AlarmSound.stop()
+                                  NativeAlarms.clearShown(this)
+                                  result.success(null)
+                              }
+                              "schedule" -> {
+                                  NativeAlarms.schedule(
+                                      this,
+                                      call.argument<Int>("id") ?: 0,
+                                      (call.argument<Number>("at") ?: 0).toLong(),
+                                      (call.argument<Number>("end") ?: 0).toLong(),
+                                      call.argument<String>("body") ?: "起床挑戰！",
+                                      call.argument<Boolean>("scream") == true
+                                  )
+                                  result.success(null)
+                              }
+                              "cancel" -> {
+                                  NativeAlarms.cancel(this, call.argument<Int>("id") ?: 0)
+                                  result.success(null)
+                              }
+                              "cancelAll" -> {
+                                  NativeAlarms.cancelAll(this)
                                   result.success(null)
                               }
                               "canOverlay" -> {
@@ -562,6 +555,240 @@ jobs:
                       true
                   } catch (e: Exception) {
                       false
+                  }
+              }
+          }
+          KOTLIN
+
+      - name: 寫入原生鬧鐘（AlarmReceiver.kt）
+        run: |
+          cat > android/app/src/main/kotlin/com/example/wake_alarm/AlarmReceiver.kt <<'KOTLIN'
+          package com.example.wake_alarm
+
+          import android.app.AlarmManager
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.media.AudioAttributes
+          import android.media.MediaPlayer
+          import android.media.RingtoneManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
+          import org.json.JSONObject
+
+          // 循環播放鬧鈴（走「鬧鐘音量」）。鬧鐘觸發與挑戰頁共用同一個播放器，不會重複播放
+          object AlarmSound {
+              private var player: MediaPlayer? = null
+              private var playingScream: Boolean? = null
+              private val handler = Handler(Looper.getMainLooper())
+              private val autoStop = Runnable { stop() }
+
+              @Synchronized
+              fun start(ctx: Context, scream: Boolean, stopAt: Long = 0L) {
+                  if (stopAt > 0) {
+                      handler.removeCallbacks(autoStop)
+                      val delay = stopAt - System.currentTimeMillis()
+                      if (delay > 0) handler.postDelayed(autoStop, delay)
+                  }
+                  if (player != null && playingScream == scream) return
+                  stop()
+                  try {
+                      val app = ctx.applicationContext
+                      val rawId = if (scream) app.resources.getIdentifier("shinji_scream", "raw", app.packageName) else 0
+                      val uri: Uri = if (rawId != 0) {
+                          Uri.parse("android.resource://${app.packageName}/$rawId")
+                      } else {
+                          RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                              ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                      }
+                      val mp = MediaPlayer()
+                      mp.setAudioAttributes(
+                          AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_ALARM)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                              .build()
+                      )
+                      mp.setDataSource(app, uri)
+                      mp.isLooping = true
+                      mp.prepare()
+                      mp.start()
+                      player = mp
+                      playingScream = scream
+                  } catch (e: Exception) {
+                  }
+              }
+
+              @Synchronized
+              fun stop() {
+                  handler.removeCallbacks(autoStop)
+                  try {
+                      player?.stop()
+                  } catch (e: Exception) {
+                  }
+                  try {
+                      player?.release()
+                  } catch (e: Exception) {
+                  }
+                  player = null
+                  playingScream = null
+              }
+          }
+
+          // 原生鬧鐘：用 AlarmManager.setAlarmClock 排程（省電模式也會準時），資料存在 SharedPreferences，重開機後還原
+          object NativeAlarms {
+              const val ACTION_FIRE = "com.example.wake_alarm.ALARM_FIRE"
+              private const val PREFS = "wake_native_alarms"
+              private const val CHANNEL = "wake_alarm_ring"
+
+              private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+              private fun firePending(ctx: Context, id: Int, flags: Int): PendingIntent? {
+                  val i = Intent(ctx, AlarmReceiver::class.java).setAction(ACTION_FIRE).putExtra("id", id)
+                  return PendingIntent.getBroadcast(ctx, id, i, flags or PendingIntent.FLAG_IMMUTABLE)
+              }
+
+              fun openIntent(ctx: Context): Intent =
+                  Intent(ctx, MainActivity::class.java).addFlags(
+                      Intent.FLAG_ACTIVITY_NEW_TASK or
+                      Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                      Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                  )
+
+              fun schedule(ctx: Context, id: Int, at: Long, end: Long, body: String, scream: Boolean) {
+                  if (at <= System.currentTimeMillis()) return
+                  val j = JSONObject().put("at", at).put("end", end).put("body", body).put("scream", scream)
+                  prefs(ctx).edit().putString(id.toString(), j.toString()).apply()
+                  register(ctx, id, at)
+              }
+
+              private fun register(ctx: Context, id: Int, at: Long) {
+                  val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  val p = firePending(ctx, id, PendingIntent.FLAG_UPDATE_CURRENT) ?: return
+                  val show = PendingIntent.getActivity(
+                      ctx, id, openIntent(ctx),
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+                  try {
+                      am.setAlarmClock(AlarmManager.AlarmClockInfo(at, show), p)
+                  } catch (e: SecurityException) {
+                      try {
+                          am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, p)
+                      } catch (e2: SecurityException) {
+                          am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, p)
+                      }
+                  }
+              }
+
+              fun cancel(ctx: Context, id: Int) {
+                  val p = firePending(ctx, id, PendingIntent.FLAG_NO_CREATE)
+                  if (p != null) {
+                      (ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager).cancel(p)
+                      p.cancel()
+                  }
+                  prefs(ctx).edit().remove(id.toString()).apply()
+                  notifications(ctx).cancel(id)
+              }
+
+              fun cancelAll(ctx: Context) {
+                  for (key in prefs(ctx).all.keys.toList()) {
+                      key.toIntOrNull()?.let { cancel(ctx, it) }
+                  }
+              }
+
+              fun restoreAll(ctx: Context) {
+                  val now = System.currentTimeMillis()
+                  for ((key, v) in prefs(ctx).all) {
+                      val id = key.toIntOrNull() ?: continue
+                      try {
+                          val at = JSONObject(v as String).getLong("at")
+                          if (at > now) register(ctx, id, at) else prefs(ctx).edit().remove(key).apply()
+                      } catch (e: Exception) {
+                      }
+                  }
+              }
+
+              fun take(ctx: Context, id: Int): JSONObject? {
+                  val raw = prefs(ctx).getString(id.toString(), null) ?: return null
+                  prefs(ctx).edit().remove(id.toString()).apply()
+                  return try { JSONObject(raw) } catch (e: Exception) { null }
+              }
+
+              private fun notifications(ctx: Context) =
+                  ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+              // 挑戰結束：把響鈴通知收掉
+              fun clearShown(ctx: Context) {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+                  try {
+                      notifications(ctx).activeNotifications
+                          .filter { it.notification.channelId == CHANNEL }
+                          .forEach { notifications(ctx).cancel(it.id) }
+                  } catch (e: Exception) {
+                  }
+              }
+
+              // 備援通知：被系統擋住無法直接打開時，鎖定畫面上用全螢幕通知打開；也可以點通知進入
+              fun show(ctx: Context, id: Int, body: String) {
+                  try {
+                      val nm = notifications(ctx)
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          val ch = NotificationChannel(CHANNEL, "起床鬧鐘（響鈴）", NotificationManager.IMPORTANCE_HIGH)
+                          ch.setSound(null, null) // 聲音由 App 自己播放
+                          ch.lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                          nm.createNotificationChannel(ch)
+                      }
+                      val content = PendingIntent.getActivity(
+                          ctx, id, openIntent(ctx),
+                          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                      )
+                      val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          Notification.Builder(ctx, CHANNEL)
+                      } else {
+                          @Suppress("DEPRECATION")
+                          Notification.Builder(ctx).setPriority(Notification.PRIORITY_MAX)
+                      }
+                      val n = b.setSmallIcon(ctx.applicationInfo.icon)
+                          .setContentTitle("醒動鬧鐘")
+                          .setContentText(body)
+                          .setCategory(Notification.CATEGORY_ALARM)
+                          .setVisibility(Notification.VISIBILITY_PUBLIC)
+                          .setOngoing(true)
+                          .setAutoCancel(false)
+                          .setContentIntent(content)
+                          .setFullScreenIntent(content, true)
+                          .build()
+                      nm.notify(id, n)
+                  } catch (e: Exception) {
+                  }
+              }
+          }
+
+          class AlarmReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  val ctx = context.applicationContext
+                  when (intent.action) {
+                      Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> NativeAlarms.restoreAll(ctx)
+                      NativeAlarms.ACTION_FIRE -> {
+                          val id = intent.getIntExtra("id", 0)
+                          val info = NativeAlarms.take(ctx, id) ?: return // 已取消或已完成
+                          val end = info.optLong("end", 0L)
+                          if (end > 0 && System.currentTimeMillis() >= end) return
+                          // 1) 立刻響自訂鈴聲；時限一到自動停
+                          AlarmSound.start(ctx, info.optBoolean("scream", false), end)
+                          // 2) 直接打開挑戰畫面（需要「顯示在其他應用程式上層」權限，不然會被系統擋）
+                          try {
+                              ctx.startActivity(NativeAlarms.openIntent(ctx))
+                          } catch (e: Exception) {
+                          }
+                          // 3) 備援：鎖定畫面的全螢幕通知
+                          NativeAlarms.show(ctx, id, info.optString("body", "起床挑戰！"))
+                      }
                   }
               }
           }
