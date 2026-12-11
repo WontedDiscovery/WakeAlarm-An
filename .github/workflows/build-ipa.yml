@@ -1,4 +1,4 @@
-name: Build unsigned IPA
+name: Build Android APK
 
 on:
   workflow_dispatch:
@@ -8,31 +8,28 @@ on:
       - "**.md"
       - ".gitignore"
 
-# 同一分支只保留最新一次建置，舊的自動取消（省 macOS 執行時間）
 concurrency:
-  group: build-ipa-${{ github.ref }}
+  group: build-apk-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    runs-on: macos-latest
-    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
-      - name: 檢查專案結構
+      - name: 檢查專案結構與字型
         run: |
-          for f in pubspec.yaml lib/main.dart lib/app_icon.dart ios_native/WakeAlarmBridge.swift ios_native/shinji_scream.caf assets/icons/orange.png assets/icons/dark.png; do
+          for f in pubspec.yaml lib/main.dart lib/app_icon.dart ios_native/shinji_scream.caf assets/icons/orange.png assets/icons/dark.png; do
             if [ ! -f "$f" ]; then
               echo "::error::缺少 $f。請確認檔案在 repo 根目錄，不要多包一層資料夾"
               exit 1
             fi
           done
-          # 字體：pubspec 宣告了 MiSans，但字型檔沒上傳（或檔名不對）時，
-          # 這次建置先把字體設定拿掉繼續跑，不讓整個 build 失敗（App 裡選 MiSans 會顯示成預設字體）
           if grep -q "family: MiSans" pubspec.yaml; then
             if [ ! -f assets/fonts/MiSans-Regular.ttf ] || [ ! -f assets/fonts/MiSans-Bold.ttf ]; then
-              echo "::warning::找不到 assets/fonts/MiSans-Regular.ttf 或 MiSans-Bold.ttf，這次建置略過 MiSans"
+              echo "::warning::找不到 MiSans 字型檔，這次建置略過 MiSans"
               python3 - <<'PYEOF'
           import re
           s = open("pubspec.yaml", encoding="utf-8").read()
@@ -42,234 +39,358 @@ jobs:
             fi
           fi
 
-      - name: 選擇 Xcode 26（AlarmKit 需要 iOS 26 SDK）
-        run: |
-          newest=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | tail -1) || true
-          if [ -n "$newest" ]; then sudo xcode-select -s "$newest"; fi
-          xcodebuild -version
-          major=$(xcrun --sdk iphoneos --show-sdk-version | cut -d. -f1)
-          echo "iOS SDK 主版本：$major"
-          if [ "$major" -lt 26 ]; then
-            echo "::error::iOS SDK 是 $major，AlarmKit 需要 iOS 26 SDK。請把 runs-on 改成 macos-26 或其他已安裝 Xcode 26 的映像"
-            exit 1
-          fi
-
-      - uses: subosito/flutter-action@v2
+      - name: 設定 Java 17
+        uses: actions/setup-java@v4
         with:
-          channel: stable
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: 設定 Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
           cache: true
 
-      - name: 產生 iOS 平台資料夾
+      - name: 產生 Android 平台資料夾
         run: |
-          flutter config --no-enable-swift-package-manager || true
-          flutter create --platforms=ios --org com.example --project-name wake_alarm "$RUNNER_TEMP/gen"
-          cp -R "$RUNNER_TEMP/gen/ios" ./ios
-          ls -la ios
+          flutter create --platforms=android --org com.example --project-name wake_alarm "$RUNNER_TEMP/gen"
+          cp -R "$RUNNER_TEMP/gen/android" ./android
 
-      - name: 準備 Podfile（沒有就用內建範本）
+      - name: 設定 Gradle（minSdk 23 與 Core Library Desugaring）
         run: |
-          if [ ! -f ios/Podfile ]; then
-            echo "沒有 Podfile，改用內建範本"
-            cat > ios/Podfile <<'RUBY'
-          platform :ios, '15.5'
-          ENV['COCOAPODS_DISABLE_STATS'] = 'true'
+          python3 - <<'PYEOF'
+          import os, re
 
-          project 'Runner', {
-            'Debug' => :debug,
-            'Profile' => :release,
-            'Release' => :release,
-          }
+          kts_path = "android/app/build.gradle.kts"
+          groovy_path = "android/app/build.gradle"
 
-          def flutter_root
-            generated_xcode_build_settings_path = File.expand_path(File.join('..', 'Flutter', 'Generated.xcconfig'), __FILE__)
-            unless File.exist?(generated_xcode_build_settings_path)
-              raise "#{generated_xcode_build_settings_path} must exist. Run flutter pub get first."
-            end
-            File.foreach(generated_xcode_build_settings_path) do |line|
-              matches = line.match(/FLUTTER_ROOT\=(.*)/)
-              return matches[1].strip if matches
-            end
-            raise "FLUTTER_ROOT not found in #{generated_xcode_build_settings_path}."
-          end
+          if os.path.isfile(kts_path):
+              s = open(kts_path, encoding="utf-8").read()
+              s = re.sub(r"minSdk\s*=\s*[^\n]+", "minSdk = 23", s)
+              s = re.sub(r"compileSdk\s*=\s*[^\n]+", "compileSdk = 35", s)
+              if "isCoreLibraryDesugaringEnabled" not in s:
+                  s = re.sub(
+                      r"(compileOptions\s*\{)",
+                      r"\1\n        isCoreLibraryDesugaringEnabled = true",
+                      s,
+                      count=1,
+                  )
+              if "desugar_jdk_libs" not in s:
+                  if "dependencies {" in s:
+                      s = re.sub(
+                          r"(dependencies\s*\{)",
+                          r'\1\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")',
+                          s,
+                          count=1,
+                      )
+                  else:
+                      s += '\ndependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n}\n'
+              open(kts_path, "w", encoding="utf-8").write(s)
+              print("已更新 build.gradle.kts")
+          elif os.path.isfile(groovy_path):
+              s = open(groovy_path, encoding="utf-8").read()
+              s = re.sub(r"minSdkVersion\s+[^\n]+", "minSdkVersion 23", s)
+              s = re.sub(r"minSdk\s+[^\n]+", "minSdk 23", s)
+              s = re.sub(r"compileSdkVersion\s+[^\n]+", "compileSdkVersion 35", s)
+              s = re.sub(r"compileSdk\s+[^\n]+", "compileSdk 35", s)
+              if "coreLibraryDesugaringEnabled" not in s:
+                  s = re.sub(
+                      r"(compileOptions\s*\{)",
+                      r"\1\n        coreLibraryDesugaringEnabled true",
+                      s,
+                      count=1,
+                  )
+              if "desugar_jdk_libs" not in s:
+                  if "dependencies {" in s:
+                      s = re.sub(
+                          r"(dependencies\s*\{)",
+                          r"\1\n    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'",
+                          s,
+                          count=1,
+                      )
+                  else:
+                      s += "\ndependencies {\n    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'\n}\n"
+              open(groovy_path, "w", encoding="utf-8").write(s)
+              print("已更新 build.gradle")
+          PYEOF
 
-          require File.expand_path(File.join('packages', 'flutter_tools', 'bin', 'podhelper'), flutter_root)
-
-          flutter_ios_podfile_setup
-
-          target 'Runner' do
-            use_frameworks! :linkage => :static
-            use_modular_headers!
-
-            flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
-            target 'RunnerTests' do
-              inherit! :search_paths
-            end
-          end
-
-          post_install do |installer|
-            installer.pods_project.targets.each do |target|
-              flutter_additional_ios_build_settings(target)
-            end
-          end
-          RUBY
-          fi
-          python3 - <<'PY'
-          import re
-          p = "ios/Podfile"
-          s = open(p, encoding="utf-8").read()
-          s, n = re.subn(r"^#?\s*platform :ios.*$", "platform :ios, '15.5'", s, count=1, flags=re.M)
-          if n == 0:
-              s = "platform :ios, '15.5'\n" + s
-          if "use_frameworks!" not in s:
-              s = s.replace("platform :ios, '15.5'", "platform :ios, '15.5'\nuse_frameworks! :linkage => :static", 1)
-          # Xcode 26 對 Pods 的每個 target 都會檢查簽名設定；我們本來就是未簽名 IPA，一律關掉
-          hook = "flutter_additional_ios_build_settings(target)"
-          if hook in s and "CODE_SIGNING_ALLOWED" not in s:
-              s = s.replace(hook, hook + "\n    target.build_configurations.each do |config|\n      config.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'\n      config.build_settings['CODE_SIGNING_REQUIRED'] = 'NO'\n      config.build_settings['CODE_SIGN_IDENTITY'] = ''\n    end", 1)
-          open(p, "w", encoding="utf-8").write(s)
-          print(s)
-          PY
-          sed -i '' "s/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]*;/IPHONEOS_DEPLOYMENT_TARGET = 15.5;/g" ios/Runner.xcodeproj/project.pbxproj
-          /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 用來偵測你的運動動作，影像只在手機上處理" ios/Runner/Info.plist || true
-          /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string 用來讓你從相簿選擇背景圖片，圖片只存在手機上" ios/Runner/Info.plist || true
-
-      - name: 加入系統鬧鐘（AlarmKit）原生程式
+      - name: 轉換自訂鬧鐘鈴聲（.caf 轉 .mp3）
         run: |
-          cp ios_native/WakeAlarmBridge.swift ios/Runner/WakeAlarmBridge.swift
-          cp ios_native/shinji_scream.caf ios/Runner/shinji_scream.caf
-          ruby -e "require 'xcodeproj'" 2>/dev/null || sudo gem install xcodeproj --no-document
-          ruby - <<'RUBY'
-          require 'xcodeproj'
-          project = Xcodeproj::Project.open('ios/Runner.xcodeproj')
-          target = project.targets.find { |t| t.name == 'Runner' } || abort('找不到 Runner target')
-          group = project.main_group.find_subpath('Runner', true)
-          ref = group.files.find { |f| f.path == 'WakeAlarmBridge.swift' } || group.new_reference('WakeAlarmBridge.swift')
-          target.add_file_references([ref]) unless target.source_build_phase.files_references.include?(ref)
-          # 自訂鈴聲音檔：加進 Copy Bundle Resources，打包後才會在 App 主 bundle 裡（AlarmKit 找得到）
-          sound = group.files.find { |f| f.path == 'shinji_scream.caf' } || group.new_reference('shinji_scream.caf')
-          target.resources_build_phase.add_file_reference(sound, true)
-          project.save
-          RUBY
-          python3 - <<'PY'
-          import re, sys
-          p = "ios/Runner/AppDelegate.swift"
-          s = open(p, encoding="utf-8").read()
-          m = re.search(r"^([ \t]*)GeneratedPluginRegistrant\.register\(with:[ \t]*([^\n]+?)\)[ \t]*$", s, re.M)
-          if not m:
-              sys.exit("找不到 GeneratedPluginRegistrant.register，無法掛上 AlarmKit bridge")
-          if "WakeAlarmBridge.register" not in s:
-              s = s[:m.end()] + f"\n{m.group(1)}WakeAlarmBridge.register(with: {m.group(2)})" + s[m.end():]
-              open(p, "w", encoding="utf-8").write(s)
-          PY
-          /usr/libexec/PlistBuddy -c "Add :NSAlarmKitUsageDescription string 用來在你設定的時間準時響鈴" ios/Runner/Info.plist || true
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          mkdir -p android/app/src/main/res/raw
+          ffmpeg -y -i ios_native/shinji_scream.caf -vn -ar 44100 -ac 2 -b:a 192k android/app/src/main/res/raw/shinji_scream.mp3
 
-      - name: 替換 App 圖標與替代圖示（assets/icons/）
+      - name: 替換 App 圖示與 5 色動態圖示（assets/icons/）
         run: |
-          python3 - <<'PY'
-          import json, os, shutil, subprocess, sys
+          python3 - <<'PYEOF'
+          import glob, os, shutil, sys
 
-          root = "ios/Runner/Assets.xcassets"
-          colors = ["orange", "blue", "green", "purple", "pink", "dark"]
+          res_dir = "android/app/src/main/res"
+          colors = ["orange", "blue", "green", "purple", "pink"]
           for c in colors:
               f = f"assets/icons/{c}.png"
               if not os.path.isfile(f):
-                  print(f"::error::缺少 {f}。請把 assets/icons/ 裡的 6 個 PNG 都上傳到 repo")
+                  print(f"::error::缺少 {f}")
                   sys.exit(1)
 
-          # 主圖示（預設橘色）與各替代圖示；每組都附上深色模式用的黑白圖
-          sets = {
-              "AppIcon": "orange",
-              "AppIconBlue": "blue",
-              "AppIconGreen": "green",
-              "AppIconPurple": "purple",
-              "AppIconPink": "pink",
-          }
-          for set_name, color in sets.items():
-              d = os.path.join(root, set_name + ".appiconset")
-              shutil.rmtree(d, ignore_errors=True)
-              os.makedirs(d)
-              shutil.copy(f"assets/icons/{color}.png", os.path.join(d, "AppIcon-1024.png"))
-              shutil.copy("assets/icons/dark.png", os.path.join(d, "AppIcon-dark-1024.png"))
-              contents = {
-                  "images": [
-                      {"filename": "AppIcon-1024.png", "idiom": "universal",
-                       "platform": "ios", "size": "1024x1024"},
-                      {"appearances": [{"appearance": "luminosity", "value": "dark"}],
-                       "filename": "AppIcon-dark-1024.png", "idiom": "universal",
-                       "platform": "ios", "size": "1024x1024"},
-                  ],
-                  "info": {"author": "xcode", "version": 1},
+          # 移除 adaptive icon XML，確保各解析度資料夾的自訂 PNG 圖示能正確顯示
+          shutil.rmtree(os.path.join(res_dir, "mipmap-anydpi-v26"), ignore_errors=True)
+          for mipmap in glob.glob(os.path.join(res_dir, "mipmap-*")):
+              shutil.copy("assets/icons/orange.png", os.path.join(mipmap, "ic_launcher.png"))
+
+          # 複製其他 4 色替代圖示到 drawable
+          drawable_dir = os.path.join(res_dir, "drawable")
+          os.makedirs(drawable_dir, exist_ok=True)
+          for c in ["blue", "green", "purple", "pink"]:
+              shutil.copy(f"assets/icons/{c}.png", os.path.join(drawable_dir, f"ic_launcher_{c}.png"))
+          print("已設定 Android 主圖示與 4 組替代圖示")
+          PYEOF
+
+      - name: 注入 Android 權限、鬧鐘接收器與動態圖示別名
+        run: |
+          python3 - <<'PYEOF'
+          import re
+
+          path = "android/app/src/main/AndroidManifest.xml"
+          s = open(path, encoding="utf-8").read()
+
+          permissions = """
+              <uses-permission android:name="android.permission.CAMERA"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
+              <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.VIBRATE"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-feature android:name="android.hardware.camera" android:required="false"/>
+          """
+          s = s.replace("<application", permissions + "\n    <application", 1)
+
+          # 讓鬧鐘響鈴時可直接喚醒並顯示在鎖定畫面上
+          s = s.replace(
+              'android:name=".MainActivity"',
+              'android:name=".MainActivity"\n            android:showWhenLocked="true"\n            android:turnScreenOn="true"',
+              1,
+          )
+
+          # 將 LAUNCHER 移交給 activity-alias，以支援動態切換桌面圖示
+          s = s.replace('<category android:name="android.intent.category.LAUNCHER"/>', '', 1)
+
+          aliases_and_receivers = """
+                  <activity-alias
+                      android:name=".AppIcon"
+                      android:enabled="true"
+                      android:exported="true"
+                      android:icon="@mipmap/ic_launcher"
+                      android:targetActivity=".MainActivity">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity-alias>
+
+                  <activity-alias
+                      android:name=".AppIconBlue"
+                      android:enabled="false"
+                      android:exported="true"
+                      android:icon="@drawable/ic_launcher_blue"
+                      android:targetActivity=".MainActivity">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity-alias>
+
+                  <activity-alias
+                      android:name=".AppIconGreen"
+                      android:enabled="false"
+                      android:exported="true"
+                      android:icon="@drawable/ic_launcher_green"
+                      android:targetActivity=".MainActivity">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity-alias>
+
+                  <activity-alias
+                      android:name=".AppIconPurple"
+                      android:enabled="false"
+                      android:exported="true"
+                      android:icon="@drawable/ic_launcher_purple"
+                      android:targetActivity=".MainActivity">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity-alias>
+
+                  <activity-alias
+                      android:name=".AppIconPink"
+                      android:enabled="false"
+                      android:exported="true"
+                      android:icon="@drawable/ic_launcher_pink"
+                      android:targetActivity=".MainActivity">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity-alias>
+
+                  <receiver
+                      android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationReceiver"
+                      android:exported="false" />
+                  <receiver
+                      android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationBootReceiver"
+                      android:exported="false">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                          <action android:name="android.intent.action.QUICKBOOT_POWERON"/>
+                          <action android:name="com.htc.intent.action.QUICKBOOT_POWERON"/>
+                      </intent-filter>
+                  </receiver>
+          """
+          s = s.replace("</application>", aliases_and_receivers + "\n    </application>", 1)
+          open(path, "w", encoding="utf-8").write(s)
+          print("已更新 AndroidManifest.xml")
+          PYEOF
+
+      - name: 寫入 Android 原生橋接程式（MainActivity.kt）
+        run: |
+          mkdir -p android/app/src/main/kotlin/com/example/wake_alarm
+          cat > android/app/src/main/kotlin/com/example/wake_alarm/MainActivity.kt <<'KOTLIN'
+          package com.example.wake_alarm
+
+          import android.content.ComponentName
+          import android.content.pm.PackageManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.view.WindowManager
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity : FlutterActivity() {
+              private val channelName = "wake_alarm/alarmkit"
+              private val iconAliases = listOf(
+                  "AppIcon",
+                  "AppIconBlue",
+                  "AppIconGreen",
+                  "AppIconPurple",
+                  "AppIconPink"
+              )
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                      setShowWhenLocked(true)
+                      setTurnScreenOn(true)
+                  } else {
+                      @Suppress("DEPRECATION")
+                      window.addFlags(
+                          WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                          WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                      )
+                  }
               }
-              with open(os.path.join(d, "Contents.json"), "w", encoding="utf-8") as fh:
-                  json.dump(contents, fh, ensure_ascii=False, indent=2)
-              print("已建立", set_name)
 
-          # 透明通道會讓角落變黑，所以先檢查
-          for c in colors:
-              f = f"assets/icons/{c}.png"
-              out = subprocess.run(["sips", "-g", "hasAlpha", f], capture_output=True, text=True).stdout
-              if "hasAlpha: yes" in out:
-                  print(f"::error::{f} 含透明通道，安裝後角落會變黑，請輸出成不含透明的 RGB 圖")
-                  sys.exit(1)
-          PY
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+                      .setMethodCallHandler { call, result ->
+                          when (call.method) {
+                              "getIcon" -> {
+                                  result.success(getCurrentIconName())
+                              }
+                              "setIcon" -> {
+                                  val requested = call.argument<String>("name")
+                                  val targetAlias = if (requested != null && iconAliases.contains(requested)) {
+                                      requested
+                                  } else {
+                                      "AppIcon"
+                                  }
+                                  result.success(switchLauncherIcon(targetAlias))
+                              }
+                              "isSupported", "requestAuthorization" -> {
+                                  // 回傳 false，讓 Flutter 端自動改用 flutter_local_notifications 精準本地鬧鐘
+                                  result.success(false)
+                              }
+                              "schedule" -> {
+                                  result.success(false)
+                              }
+                              "cancel", "stop" -> {
+                                  result.success(null)
+                              }
+                              else -> {
+                                  result.notImplemented()
+                              }
+                          }
+                      }
+              }
 
-          # 告訴 Xcode 有哪些替代圖示（Xcode 會自動產生對應的 Info.plist 設定）
-          ruby -e "require 'xcodeproj'" 2>/dev/null || sudo gem install xcodeproj --no-document
-          ruby <<'RUBY'
-          require 'xcodeproj'
-          project = Xcodeproj::Project.open('ios/Runner.xcodeproj')
-          target = project.targets.find { |t| t.name == 'Runner' }
-          raise '找不到 Runner target' unless target
-          target.build_configurations.each do |config|
-            config.build_settings['ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES'] =
-              'AppIconBlue AppIconGreen AppIconPurple AppIconPink'
-            # 未簽名 IPA：不要求開發團隊
-            config.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'
-            config.build_settings['CODE_SIGNING_REQUIRED'] = 'NO'
-            config.build_settings['CODE_SIGN_IDENTITY'] = ''
-          end
-          project.save
-          puts '已設定替代圖示'
-          RUBY
+              private fun getCurrentIconName(): String? {
+                  val pm = packageManager
+                  for (alias in iconAliases) {
+                      if (alias == "AppIcon") continue
+                      val cn = ComponentName(this, "$packageName.$alias")
+                      if (pm.getComponentEnabledSetting(cn) == PackageManager.COMPONENT_ENABLED_STATE_ENABLED) {
+                          return alias
+                      }
+                  }
+                  return null
+              }
+
+              private fun switchLauncherIcon(targetAlias: String): Boolean {
+                  return try {
+                      val pm = packageManager
+                      for (alias in iconAliases) {
+                          val cn = ComponentName(this, "$packageName.$alias")
+                          val newState = if (alias == targetAlias) {
+                              PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                          } else {
+                              PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+                          }
+                          pm.setComponentEnabledSetting(cn, newState, PackageManager.DONT_KILL_APP)
+                      }
+                      true
+                  } catch (e: Exception) {
+                      false
+                  }
+              }
+          }
+          KOTLIN
 
       - name: 安裝套件
         run: flutter pub get
 
-      - name: 檢查 Dart 程式（有錯誤會直接列出來）
+      - name: 檢查 Dart 程式
         run: |
           set +e
           flutter analyze --no-fatal-infos --no-fatal-warnings 2>&1 | tee analyze.log
           status=${PIPESTATUS[0]}
           set -e
           if [ "$status" -ne 0 ]; then
-            echo "::error::Dart 程式有錯誤，請看上面標有 error 的那幾行（檔名:行:列）"
+            echo "::error::Dart 程式有錯誤，請看上方標有 error 的行數"
             grep -E "^ *error" analyze.log || true
             exit 1
           fi
-          echo "Dart 程式檢查通過"
 
-      - name: 建置 iOS（不簽名）
+      - name: 建置 Android Release APK
         run: |
           set -o pipefail
-          flutter build ios --release --no-codesign -v 2>&1 | tee build.log || {
-            echo "::group::真正的錯誤訊息"
-            grep -nE "Error:|error:|\.dart:[0-9]+:[0-9]+|\.swift:[0-9]+:[0-9]+|Error \(Xcode\)" build.log | grep -v "warning:" | head -40
-            echo "---- The following build commands failed ----"
-            grep -n -A12 "The following build commands failed" build.log | head -60
-            echo "---- 最後 100 行 ----"
+          flutter build apk --release -v 2>&1 | tee build.log || {
+            echo "::group::建置錯誤摘要"
+            grep -nE "FAILURE:|Execution failed|Error:|error:|\.dart:[0-9]+:[0-9]+|\.kt:[0-9]+:[0-9]+" build.log | head -50
             tail -n 100 build.log
             echo "::endgroup::"
             exit 1
           }
 
-      - name: 打包成 .ipa
-        run: |
-          mkdir Payload
-          cp -R build/ios/iphoneos/Runner.app Payload/
-          zip -qr WakeAlarm-unsigned.ipa Payload
-
-      - name: 上傳 .ipa
+      - name: 上傳 APK
         uses: actions/upload-artifact@v4
         with:
-          name: WakeAlarm-unsigned
-          path: WakeAlarm-unsigned.ipa
+          name: WakeAlarm-Android-APK
+          path: build/app/outputs/flutter-apk/app-release.apk
