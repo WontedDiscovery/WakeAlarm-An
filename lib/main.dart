@@ -7,6 +7,7 @@ import 'app_icon.dart';
 import 'appearance.dart';
 import 'cloud.dart';
 import 'friends_page.dart';
+import 'guard.dart';
 import 'liquid_glass.dart';
 import 'core.dart';
 import 'ringing.dart';
@@ -74,6 +75,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (mounted) setState(() {});
     });
     _refresh();
+    // 第一次畫面出來後，檢查防作弊需要的權限
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(checkGuardPermissions(context));
+    });
   }
 
   @override
