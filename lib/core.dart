@@ -264,10 +264,12 @@ Future<void> initNotifications() async {
   tz.initializeTimeZones();
   final dynamic zone = await FlutterTimezone.getLocalTimezone();
   tz.setLocalLocation(tz.getLocation(zone is String ? zone : zone.identifier as String));
-  await _plugin.initialize(InitializationSettings(
-    android: AndroidInitializationSettings('@mipmap/ic_launcher'),
-    iOS: DarwinInitializationSettings(),
-  ));
+  await _plugin.initialize(
+    settings: InitializationSettings(
+      android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+      iOS: DarwinInitializationSettings(),
+    ),
+  );
   // Android：建立鬧鐘通知頻道，並請求通知權限（Android 13 以上需要）；iOS 上這些會拿到 null，不做事
   try {
     final android = _plugin.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
@@ -406,11 +408,11 @@ Future<void> _scheduleNotifications(Store store, List<Alarm> alarms, DateTime no
   jobs.sort((x, y) => x.$1.compareTo(y.$1));
   for (final (time, id, body, tone) in jobs) {
     await _plugin.zonedSchedule(
-      id,
-      '醒動鬧鐘',
-      body,
-      tz.TZDateTime.from(time, tz.local),
-      NotificationDetails(
+      id: id,
+      title: '醒動鬧鐘',
+      body: body,
+      scheduledDate: tz.TZDateTime.from(time, tz.local),
+      notificationDetails: NotificationDetails(
         android: androidDetails,
         // 時間敏感：可在部分專注模式下顯示（需要 App 有時間敏感通知權限）
         iOS: DarwinNotificationDetails(
@@ -419,7 +421,6 @@ Future<void> _scheduleNotifications(Store store, List<Alarm> alarms, DateTime no
         ),
       ),
       androidScheduleMode: exact ? AndroidScheduleMode.exactAllowWhileIdle : AndroidScheduleMode.inexactAllowWhileIdle,
-      uiLocalNotificationDateInterpretation: UILocalNotificationDateInterpretation.absoluteTime,
     );
   }
 }
@@ -438,7 +439,7 @@ int _ringNoticeId(Alarm a, DateTime day, int r) {
 // 這次響鈴已經有結果（成功、失敗或時限到）：把還沒發出的通知取消掉
 Future<void> cancelRingRepeats(Alarm a, DateTime day) async {
   for (var r = 0; r <= maxRepeats; r++) {
-    await _plugin.cancel(_ringNoticeId(a, day, r));
+    await _plugin.cancel(id: _ringNoticeId(a, day, r));
   }
 }
 
@@ -457,11 +458,11 @@ const timerNoticeId = 1000000001;
 Future<void> scheduleTimerNotice(DateTime at) async {
   if (!at.isAfter(DateTime.now())) return;
   await _plugin.zonedSchedule(
-    timerNoticeId,
-    '醒動鬧鐘',
-    '計時器時間到！',
-    tz.TZDateTime.from(at, tz.local),
-    NotificationDetails(
+    id: timerNoticeId,
+    title: '醒動鬧鐘',
+    body: '計時器時間到！',
+    scheduledDate: tz.TZDateTime.from(at, tz.local),
+    notificationDetails: NotificationDetails(
       android: AndroidNotificationDetails(
         _alarmChannelId,
         '起床鬧鐘',
@@ -472,11 +473,10 @@ Future<void> scheduleTimerNotice(DateTime at) async {
       iOS: DarwinNotificationDetails(interruptionLevel: InterruptionLevel.timeSensitive),
     ),
     androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
-    uiLocalNotificationDateInterpretation: UILocalNotificationDateInterpretation.absoluteTime,
   );
 }
 
-Future<void> cancelTimerNotice() => _plugin.cancel(timerNoticeId);
+Future<void> cancelTimerNotice() => _plugin.cancel(id: timerNoticeId);
 
 // 重排鬧鐘時會清掉所有通知（包括計時器的），所以重排後把計時器的通知補回來
 Future<void> rescheduleAll(Store store, List<Alarm> alarms, DateTime now) async {
