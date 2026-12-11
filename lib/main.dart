@@ -129,7 +129,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<void> _checkRing() async {
     if (_ringOpen || !mounted) return;
     final ring = _currentRing();
-    if (ring == null) return;
+    if (ring == null) {
+      unawaited(AppGuard.stop()); // 原生鬧鐘可能已經在響，但這次響鈴已有結果或時限已過：停掉
+      return;
+    }
     _ringOpen = true;
     try {
       await Navigator.of(context).push(MaterialPageRoute(
