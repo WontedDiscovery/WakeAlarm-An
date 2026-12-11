@@ -45,6 +45,9 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: 快取 Gradle 依賴
+        uses: gradle/actions/setup-gradle@v4
+
       - name: 設定 Flutter
         uses: subosito/flutter-action@v2
         with:
@@ -56,11 +59,67 @@ jobs:
           flutter create --platforms=android --org com.example --project-name wake_alarm "$RUNNER_TEMP/gen"
           cp -R "$RUNNER_TEMP/gen/android" ./android
 
-      - name: 設定 Gradle（minSdk 23 與 Core Library Desugaring）
+      - name: 設定 Maven 鏡像站與統一 Java/Kotlin 17 編譯目標
         run: |
           python3 - <<'PYEOF'
           import os, re
 
+          # 1. 優先使用 Google 官方 Maven Central 鏡像站，避免 429 限流
+          for p in ["android/settings.gradle.kts", "android/build.gradle.kts"]:
+              if os.path.isfile(p):
+                  txt = open(p, encoding="utf-8").read()
+                  txt = txt.replace(
+                      "mavenCentral()",
+                      'maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }\n        mavenCentral()'
+                  )
+                  open(p, "w", encoding="utf-8").write(txt)
+
+          for p in ["android/settings.gradle", "android/build.gradle"]:
+              if os.path.isfile(p):
+                  txt = open(p, encoding="utf-8").read()
+                  txt = txt.replace(
+                      "mavenCentral()",
+                      "maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }\n        mavenCentral()"
+                  )
+                  open(p, "w", encoding="utf-8").write(txt)
+
+          # 2. 統一所有外掛子模組（含 flutter_timezone）的 Java 與 Kotlin JVM Target 為 17
+          if os.path.isfile("android/build.gradle.kts"):
+              root_gradle = open("android/build.gradle.kts", encoding="utf-8").read()
+              jvm_fix_kts = """
+          subprojects {
+              tasks.withType<JavaCompile>().configureEach {
+                  sourceCompatibility = "17"
+                  targetCompatibility = "17"
+              }
+              tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+                  compilerOptions {
+                      jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+                  }
+              }
+          }
+          """
+              root_gradle += "\n" + jvm_fix_kts
+              open("android/build.gradle.kts", "w", encoding="utf-8").write(root_gradle)
+          elif os.path.isfile("android/build.gradle"):
+              root_gradle = open("android/build.gradle", encoding="utf-8").read()
+              jvm_fix_groovy = """
+          subprojects {
+              tasks.withType(JavaCompile).configureEach {
+                  sourceCompatibility = '17'
+                  targetCompatibility = '17'
+              }
+              tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
+                  compilerOptions {
+                      jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+                  }
+              }
+          }
+          """
+              root_gradle += "\n" + jvm_fix_groovy
+              open("android/build.gradle", "w", encoding="utf-8").write(root_gradle)
+
+          # 3. 設定 app 模組的 minSdk 23、Java 17 與 Core Library Desugaring
           kts_path = "android/app/build.gradle.kts"
           groovy_path = "android/app/build.gradle"
 
@@ -68,6 +127,8 @@ jobs:
               s = open(kts_path, encoding="utf-8").read()
               s = re.sub(r"minSdk\s*=\s*[^\n]+", "minSdk = 23", s)
               s = re.sub(r"compileSdk\s*=\s*[^\n]+", "compileSdk = 35", s)
+              s = s.replace("JavaVersion.VERSION_11", "JavaVersion.VERSION_17")
+              s = s.replace("JavaVersion.VERSION_1_8", "JavaVersion.VERSION_17")
               if "isCoreLibraryDesugaringEnabled" not in s:
                   s = re.sub(
                       r"(compileOptions\s*\{)",
@@ -93,6 +154,8 @@ jobs:
               s = re.sub(r"minSdk\s+[^\n]+", "minSdk 23", s)
               s = re.sub(r"compileSdkVersion\s+[^\n]+", "compileSdkVersion 35", s)
               s = re.sub(r"compileSdk\s+[^\n]+", "compileSdk 35", s)
+              s = s.replace("JavaVersion.VERSION_11", "JavaVersion.VERSION_17")
+              s = s.replace("JavaVersion.VERSION_1_8", "JavaVersion.VERSION_17")
               if "coreLibraryDesugaringEnabled" not in s:
                   s = re.sub(
                       r"(compileOptions\s*\{)",
@@ -133,12 +196,10 @@ jobs:
                   print(f"::error::缺少 {f}")
                   sys.exit(1)
 
-          # 移除 adaptive icon XML，確保各解析度資料夾的自訂 PNG 圖示能正確顯示
           shutil.rmtree(os.path.join(res_dir, "mipmap-anydpi-v26"), ignore_errors=True)
           for mipmap in glob.glob(os.path.join(res_dir, "mipmap-*")):
               shutil.copy("assets/icons/orange.png", os.path.join(mipmap, "ic_launcher.png"))
 
-          # 複製其他 4 色替代圖示到 drawable
           drawable_dir = os.path.join(res_dir, "drawable")
           os.makedirs(drawable_dir, exist_ok=True)
           for c in ["blue", "green", "purple", "pink"]:
@@ -149,13 +210,14 @@ jobs:
       - name: 注入 Android 權限、鬧鐘接收器與動態圖示別名
         run: |
           python3 - <<'PYEOF'
-          import re
-
           path = "android/app/src/main/AndroidManifest.xml"
           s = open(path, encoding="utf-8").read()
 
           permissions = """
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
               <uses-permission android:name="android.permission.CAMERA"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
               <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
               <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
@@ -168,14 +230,12 @@ jobs:
           """
           s = s.replace("<application", permissions + "\n    <application", 1)
 
-          # 讓鬧鐘響鈴時可直接喚醒並顯示在鎖定畫面上
           s = s.replace(
               'android:name=".MainActivity"',
               'android:name=".MainActivity"\n            android:showWhenLocked="true"\n            android:turnScreenOn="true"',
               1,
           )
 
-          # 將 LAUNCHER 移交給 activity-alias，以支援動態切換桌面圖示
           s = s.replace('<category android:name="android.intent.category.LAUNCHER"/>', '', 1)
 
           aliases_and_receivers = """
@@ -315,7 +375,6 @@ jobs:
                                   result.success(switchLauncherIcon(targetAlias))
                               }
                               "isSupported", "requestAuthorization" -> {
-                                  // 回傳 false，讓 Flutter 端自動改用 flutter_local_notifications 精準本地鬧鐘
                                   result.success(false)
                               }
                               "schedule" -> {
@@ -383,7 +442,8 @@ jobs:
           set -o pipefail
           flutter build apk --release -v 2>&1 | tee build.log || {
             echo "::group::建置錯誤摘要"
-            grep -nE "FAILURE:|Execution failed|Error:|error:|\.dart:[0-9]+:[0-9]+|\.kt:[0-9]+:[0-9]+" build.log | head -50
+            grep -n -A 8 "Execution failed for task" build.log || true
+            grep -nE "FAILURE:|Error:|error:|\.dart:[0-9]+:[0-9]+|\.kt:[0-9]+:[0-9]+" build.log | head -50
             tail -n 100 build.log
             echo "::endgroup::"
             exit 1
