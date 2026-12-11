@@ -3,10 +3,10 @@ import 'dart:io';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
-import 'package:google_mlkit_commons/google_mlkit_commons.dart';
 import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 
 import 'core.dart';
+import 'ml_input.dart';
 import 'liquid_glass.dart';
 import 'ringing.dart';
 import 'themes.dart';
@@ -26,7 +26,6 @@ class _PracticePageState extends State<PracticePage> with WidgetsBindingObserver
   Exercise _exercise = Exercise.jumpingJack;
   int _target = 10;
   CameraController? _cam;
-  InputImageRotation _rotation = InputImageRotation.rotation0deg;
   String _hint = '準備鏡頭中…';
   bool _busy = false; // 上一張影格還在處理中，就略過這一張
   bool _done = false; // 已達目標：停止計數
@@ -98,8 +97,6 @@ class _PracticePageState extends State<PracticePage> with WidgetsBindingObserver
         unawaited(_disposePracticeCamera(c));
         return;
       }
-      _rotation = InputImageRotationValue.fromRawValue(cam.sensorOrientation) ??
-          InputImageRotation.rotation0deg;
       _cam = c;
       await c.startImageStream(_onImage);
       if (mounted) setState(() => _hint = _promptText());
@@ -116,19 +113,12 @@ class _PracticePageState extends State<PracticePage> with WidgetsBindingObserver
   }
 
   Future<void> _onImage(CameraImage img) async {
-    if (_busy || _done || _cam == null) return;
+    final c = _cam;
+    if (_busy || _done || c == null) return;
     _busy = true;
     try {
-      final plane = img.planes.first;
-      final input = InputImage.fromBytes(
-        bytes: plane.bytes,
-        metadata: InputImageMetadata(
-          size: Size(img.width.toDouble(), img.height.toDouble()),
-          rotation: _rotation,
-          format: Platform.isAndroid ? InputImageFormat.nv21 : InputImageFormat.bgra8888,
-          bytesPerRow: plane.bytesPerRow,
-        ),
-      );
+      final input = cameraImageToInput(img, c);
+      if (input == null) return;
       final poses = await _detector.processImage(input);
       if (!mounted || _done) return;
       if (poses.isEmpty) {
@@ -143,8 +133,10 @@ class _PracticePageState extends State<PracticePage> with WidgetsBindingObserver
           _hint = _promptText();
         }
       });
-    } catch (_) {
-      // 單一影格失敗就略過，下一幀再試
+    } catch (e) {
+      // 單一影格失敗就略過，下一幀再試；但把錯誤顯示出來，方便找問題
+      debugPrint('姿勢辨識出錯：$e');
+      if (mounted && !_done) setState(() => _hint = '辨識出錯：$e');
     } finally {
       _busy = false;
     }
