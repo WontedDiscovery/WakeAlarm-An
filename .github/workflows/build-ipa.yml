@@ -39,11 +39,11 @@ jobs:
             fi
           fi
 
-      - name: 設定 Java 17
+      - name: 設定 Java 21（AGP 9 的 lint 需要 Java 21）
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '21'
 
       - name: 快取 Gradle 依賴
         uses: gradle/actions/setup-gradle@v4
