@@ -12,6 +12,24 @@ class AppGuard {
   static Future<void> start({required bool scream}) => _call('start', {'scream': scream});
   static Future<void> stop() => _call('stop');
 
+  /// Android 原生鬧鐘：時間到直接播放鈴聲並打開挑戰畫面（不靠通知）
+  static Future<void> scheduleNative({
+    required int id,
+    required DateTime at,
+    required DateTime end,
+    required String body,
+    required bool scream,
+  }) =>
+      _call('schedule', {
+        'id': id,
+        'at': at.millisecondsSinceEpoch,
+        'end': end.millisecondsSinceEpoch,
+        'body': body,
+        'scream': scream,
+      });
+  static Future<void> cancelNative(int id) => _call('cancel', {'id': id});
+  static Future<void> cancelAllNative() => _call('cancelAll');
+
   static Future<bool> canOverlay() async => await _ask('canOverlay');
   static Future<bool> canFullScreen() async => await _ask('canFullScreen');
   static Future<void> openOverlaySettings() => _call('openOverlay');
