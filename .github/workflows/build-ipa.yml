@@ -300,6 +300,12 @@ jobs:
                       </intent-filter>
                   </activity-alias>
 
+                  <provider
+                      android:name=".CrashProvider"
+                      android:authorities="${applicationId}.crashlog"
+                      android:exported="false"
+                      android:initOrder="2147483647" />
+
                   <receiver
                       android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationReceiver"
                       android:exported="false" />
@@ -423,6 +429,163 @@ jobs:
           }
           KOTLIN
 
+      - name: 寫入閃退記錄器（CrashProvider.kt）
+        run: |
+          mkdir -p android/app/src/main/kotlin/com/example/wake_alarm
+          cat > android/app/src/main/kotlin/com/example/wake_alarm/CrashProvider.kt <<'KOTLIN'
+          package com.example.wake_alarm
+
+          import android.app.ActivityManager
+          import android.content.ContentProvider
+          import android.content.ContentValues
+          import android.content.Context
+          import android.database.Cursor
+          import android.net.Uri
+          import android.os.Build
+          import java.io.File
+          import java.io.PrintWriter
+          import java.io.StringWriter
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          // App 一啟動（比 Application 和其他套件都早）就掛上錯誤記錄。
+          // 閃退原因會寫到：內部儲存空間/Android/media/com.example.wake_alarm/wake_crash_log.txt
+          class CrashProvider : ContentProvider() {
+
+              override fun onCreate(): Boolean {
+                  val ctx = context ?: return true
+                  try {
+                      val dir = logDir(ctx)
+                      val javaFile = File(dir, "wake_java_crash.txt")
+                      val viewFile = File(dir, "wake_crash_log.txt")
+                      val sb = StringBuilder()
+                      sb.append("== 醒動鬧鐘 閃退記錄 ==\n")
+                      sb.append("產生時間: ").append(now()).append("\n")
+                      sb.append("手機: ").append(Build.MANUFACTURER).append(" ").append(Build.MODEL)
+                      sb.append(" / Android ").append(Build.VERSION.RELEASE)
+                      sb.append(" (API ").append(Build.VERSION.SDK_INT).append(")\n")
+                      sb.append("ABI: ").append(Build.SUPPORTED_ABIS.joinToString(",")).append("\n\n")
+
+                      if (Build.VERSION.SDK_INT >= 30) {
+                          val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                          val exits = am.getHistoricalProcessExitReasons(ctx.packageName, 0, 5)
+                          sb.append("-- 最近幾次結束原因（新到舊）--\n")
+                          for (e in exits) {
+                              sb.append(now(e.timestamp)).append("  ").append(reasonName(e.reason))
+                              sb.append("  status=").append(e.status)
+                              sb.append("  desc=").append(e.description).append("\n")
+                              if (e.reason == 5) {
+                                  try {
+                                      val stream = e.traceInputStream
+                                      if (stream != null) {
+                                          val bytes = stream.use { it.readBytes() }
+                                          sb.append(printable(bytes)).append("\n")
+                                      }
+                                  } catch (t: Throwable) {
+                                  }
+                              }
+                          }
+                          sb.append("\n")
+                      }
+
+                      if (javaFile.exists()) {
+                          sb.append("-- 上一次的 Java/Kotlin 例外 --\n")
+                          sb.append(javaFile.readText()).append("\n")
+                      }
+                      viewFile.writeText(sb.toString())
+
+                      val previous = Thread.getDefaultUncaughtExceptionHandler()
+                      Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+                          try {
+                              val sw = StringWriter()
+                              error.printStackTrace(PrintWriter(sw))
+                              val text = now() + "  thread=" + thread.name + "\n" + sw.toString()
+                              javaFile.writeText(text)
+                              viewFile.appendText("\n-- 剛剛的 Java/Kotlin 例外 --\n" + text)
+                          } catch (t: Throwable) {
+                          }
+                          previous?.uncaughtException(thread, error)
+                      }
+                  } catch (t: Throwable) {
+                  }
+                  return true
+              }
+
+              private fun logDir(ctx: Context): File {
+                  var media: File? = null
+                  try {
+                      media = ctx.externalMediaDirs.firstOrNull { it != null }
+                  } catch (t: Throwable) {
+                  }
+                  val dir = media ?: ctx.getExternalFilesDir(null) ?: ctx.filesDir
+                  dir.mkdirs()
+                  return dir
+              }
+
+              private fun now(ts: Long = System.currentTimeMillis()): String {
+                  return SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(ts))
+              }
+
+              private fun reasonName(r: Int): String = when (r) {
+                  0 -> "UNKNOWN"
+                  1 -> "EXIT_SELF（App 自己結束）"
+                  2 -> "SIGNALED（被系統訊號終止）"
+                  3 -> "LOW_MEMORY（記憶體不足）"
+                  4 -> "CRASH（Java/Kotlin 例外閃退）"
+                  5 -> "CRASH_NATIVE（原生程式閃退）"
+                  6 -> "ANR（沒有回應）"
+                  7 -> "INITIALIZATION_FAILURE（啟動失敗）"
+                  8 -> "PERMISSION_CHANGE"
+                  9 -> "EXCESSIVE_RESOURCE_USAGE"
+                  10 -> "USER_REQUESTED"
+                  11 -> "USER_STOPPED"
+                  12 -> "DEPENDENCY_DIED"
+                  13 -> "OTHER"
+                  else -> "reason=" + r
+              }
+
+              // 原生閃退的記錄是二進位格式，這裡只把看得懂的文字片段撈出來
+              private fun printable(bytes: ByteArray): String {
+                  val out = StringBuilder()
+                  val run = StringBuilder()
+                  for (b in bytes) {
+                      val c = b.toInt() and 0xff
+                      if (c in 32..126) {
+                          run.append(c.toChar())
+                      } else {
+                          if (run.length >= 5) out.append(run).append("\n")
+                          run.setLength(0)
+                      }
+                      if (out.length > 12000) break
+                  }
+                  if (run.length >= 5) out.append(run).append("\n")
+                  return out.toString()
+              }
+
+              override fun query(
+                  uri: Uri,
+                  projection: Array<out String>?,
+                  selection: String?,
+                  selectionArgs: Array<out String>?,
+                  sortOrder: String?
+              ): Cursor? = null
+
+              override fun getType(uri: Uri): String? = null
+
+              override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+
+              override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+
+              override fun update(
+                  uri: Uri,
+                  values: ContentValues?,
+                  selection: String?,
+                  selectionArgs: Array<out String>?
+              ): Int = 0
+          }
+          KOTLIN
+
       - name: 安裝套件（補上程式碼有 import 但沒宣告的套件）
         run: |
           flutter pub add cross_file google_mlkit_commons
@@ -443,7 +606,7 @@ jobs:
       - name: 建置 Android Release APK
         run: |
           set -o pipefail
-          flutter build apk --release -v 2>&1 | tee build.log || {
+          flutter build apk --release --no-shrink -v 2>&1 | tee build.log || {
             echo "::group::建置錯誤摘要"
             grep -n -A 8 "Execution failed for task" build.log || true
             grep -nE "FAILURE:|Error:|error:|\.dart:[0-9]+:[0-9]+|\.kt:[0-9]+:[0-9]+" build.log | head -50
