@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 
 import 'core.dart';
+import 'guard.dart';
 import 'ml_input.dart';
 import 'share_card.dart';
 
@@ -168,6 +169,8 @@ class _RingingPageState extends State<RingingPage> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    // 防作弊：挑戰沒完成前持續響鈴，離開 App 會被拉回來（Android）
+    unawaited(AppGuard.start(scream: widget.ring.alarm.ringtone == Ringtone.scream));
     WidgetsBinding.instance.addObserver(this);
     final state = WidgetsBinding.instance.lifecycleState;
     _active = state == null || state == AppLifecycleState.resumed;
@@ -178,6 +181,7 @@ class _RingingPageState extends State<RingingPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    unawaited(AppGuard.stop()); // 保險：頁面關掉一定停止響鈴與拉回
     WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
     _retry?.cancel();
@@ -306,6 +310,7 @@ class _RingingPageState extends State<RingingPage> with WidgetsBindingObserver {
     _timer?.cancel();
     _retry?.cancel();
     _releaseCamera(showHint: false);
+    await AppGuard.stop(); // 挑戰結束（成功或時限到）：解除防作弊
     try {
       await resolve(widget.store, widget.ring.alarm, widget.ring.day, ok);
     } catch (e) {
