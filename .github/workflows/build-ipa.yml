@@ -603,10 +603,21 @@ jobs:
             exit 1
           fi
 
+      - name: 寫入 R8 保留規則（修 WorkManager 閃退）
+        run: |
+          cat > android/app/proguard-rules.pro <<'PROEOF'
+          -keep class * extends androidx.room.RoomDatabase { <init>(); }
+          -keep class androidx.work.impl.WorkDatabase_Impl { *; }
+          -keep class androidx.work.** { *; }
+          -dontwarn androidx.work.**
+          PROEOF
+          echo "已寫入 android/app/proguard-rules.pro："
+          cat android/app/proguard-rules.pro
+
       - name: 建置 Android Release APK
         run: |
           set -o pipefail
-          flutter build apk --release --no-shrink -v 2>&1 | tee build.log || {
+          flutter build apk --release -v 2>&1 | tee build.log || {
             echo "::group::建置錯誤摘要"
             grep -n -A 8 "Execution failed for task" build.log || true
             grep -nE "FAILURE:|Error:|error:|\.dart:[0-9]+:[0-9]+|\.kt:[0-9]+:[0-9]+" build.log | head -50
