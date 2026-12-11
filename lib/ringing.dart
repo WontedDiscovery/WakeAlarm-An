@@ -4,10 +4,10 @@ import 'dart:math';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
-import 'package:google_mlkit_commons/google_mlkit_commons.dart';
 import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 
 import 'core.dart';
+import 'ml_input.dart';
 import 'share_card.dart';
 
 PoseLandmark? _lm(Pose p, PoseLandmarkType t) {
@@ -157,7 +157,6 @@ class _RingingPageState extends State<RingingPage> with WidgetsBindingObserver {
       widget.ring.alarm.ringAt(widget.ring.day).add(const Duration(minutes: windowMinutes));
   late int _left = _deadline.difference(DateTime.now()).inSeconds;
   CameraController? _cam;
-  InputImageRotation _rotation = InputImageRotation.rotation0deg;
   String _hint = '準備鏡頭中…';
   bool _busy = false;
   bool _done = false;
@@ -247,8 +246,6 @@ class _RingingPageState extends State<RingingPage> with WidgetsBindingObserver {
         unawaited(_disposeCamera(c));
         return;
       }
-      _rotation = InputImageRotationValue.fromRawValue(cam.sensorOrientation) ??
-          InputImageRotation.rotation0deg;
       _cam = c;
       await c.startImageStream(_onImage);
       if (mounted) {
@@ -275,19 +272,12 @@ class _RingingPageState extends State<RingingPage> with WidgetsBindingObserver {
   }
 
   Future<void> _onImage(CameraImage img) async {
-    if (_busy || _done || _cam == null) return;
+    final c = _cam;
+    if (_busy || _done || c == null) return;
     _busy = true;
     try {
-      final plane = img.planes.first;
-      final input = InputImage.fromBytes(
-        bytes: plane.bytes,
-        metadata: InputImageMetadata(
-          size: Size(img.width.toDouble(), img.height.toDouble()),
-          rotation: _rotation,
-          format: Platform.isAndroid ? InputImageFormat.nv21 : InputImageFormat.bgra8888,
-          bytesPerRow: plane.bytesPerRow,
-        ),
-      );
+      final input = cameraImageToInput(img, c);
+      if (input == null) return;
       final poses = await _detector.processImage(input);
       if (!mounted || _done) return;
       if (poses.isEmpty) {
@@ -298,10 +288,13 @@ class _RingingPageState extends State<RingingPage> with WidgetsBindingObserver {
       if (_counter.count >= widget.ring.alarm.target) {
         _finish(true);
       } else {
-        setState(() {});
+        setState(() => _hint = '請對準鏡頭，做出「${exerciseName(widget.ring.alarm.exercise)}」'
+            '${exerciseTip(widget.ring.alarm.exercise)}');
       }
-    } catch (_) {
-      // 單一影格失敗就略過，下一幀再試
+    } catch (e) {
+      // 單一影格失敗就略過，下一幀再試；但把錯誤顯示出來，方便找問題
+      debugPrint('姿勢辨識出錯：$e');
+      if (mounted && !_done) setState(() => _hint = '辨識出錯：$e');
     } finally {
       _busy = false;
     }
