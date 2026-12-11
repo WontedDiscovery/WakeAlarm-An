@@ -258,7 +258,8 @@ DateTime? nextRingAt(Store s, DateTime now) {
 
 final _plugin = FlutterLocalNotificationsPlugin();
 
-const _alarmChannelId = 'wake_alarm';
+// 改成 v2：舊頻道的聲音類型建立後就改不了，換新頻道才會走「鬧鐘音量」
+const _alarmChannelId = 'wake_alarm_v2';
 
 Future<void> initNotifications() async {
   tz.initializeTimeZones();
@@ -278,6 +279,7 @@ Future<void> initNotifications() async {
       '起床鬧鐘',
       description: '到時間提醒你起床運動',
       importance: Importance.max,
+      audioAttributesUsage: AudioAttributesUsage.alarm,
     ));
     unawaited(android?.requestNotificationsPermission()); // 不等使用者按允許，免得卡住啟動
   } catch (_) {}
@@ -370,6 +372,11 @@ Future<void> _scheduleNotifications(Store store, List<Alarm> alarms, DateTime no
     importance: Importance.max,
     priority: Priority.max,
     category: AndroidNotificationCategory.alarm,
+    audioAttributesUsage: AudioAttributesUsage.alarm,
+    // 鎖定畫面或螢幕關著時：直接打開挑戰畫面，而不是只跳通知
+    fullScreenIntent: true,
+    ongoing: true, // 不能滑掉
+    autoCancel: false,
   );
   final done = store.results;
   // 還沒過時限的響鈴（含昨天跨午夜的），依時間排序
