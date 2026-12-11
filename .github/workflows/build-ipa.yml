@@ -123,14 +123,13 @@ jobs:
               root_gradle += "\n" + jvm_fix_groovy
               open("android/build.gradle", "w", encoding="utf-8").write(root_gradle)
 
-          # 3. 設定 app 模組的 minSdk 23、Java 17 與 Core Library Desugaring
+          # 3. 設定 app 模組的 minSdk 24、Java 17 與 Core Library Desugaring
           kts_path = "android/app/build.gradle.kts"
           groovy_path = "android/app/build.gradle"
 
           if os.path.isfile(kts_path):
               s = open(kts_path, encoding="utf-8").read()
-              s = re.sub(r"minSdk\s*=\s*[^\n]+", "minSdk = 23", s)
-              s = re.sub(r"compileSdk\s*=\s*[^\n]+", "compileSdk = 35", s)
+              s = re.sub(r"minSdk\s*=\s*[^\n]+", "minSdk = 24", s)
               s = s.replace("JavaVersion.VERSION_11", "JavaVersion.VERSION_17")
               s = s.replace("JavaVersion.VERSION_1_8", "JavaVersion.VERSION_17")
               if "isCoreLibraryDesugaringEnabled" not in s:
@@ -154,10 +153,8 @@ jobs:
               print("已更新 build.gradle.kts")
           elif os.path.isfile(groovy_path):
               s = open(groovy_path, encoding="utf-8").read()
-              s = re.sub(r"minSdkVersion\s+[^\n]+", "minSdkVersion 23", s)
-              s = re.sub(r"minSdk\s+[^\n]+", "minSdk 23", s)
-              s = re.sub(r"compileSdkVersion\s+[^\n]+", "compileSdkVersion 35", s)
-              s = re.sub(r"compileSdk\s+[^\n]+", "compileSdk 35", s)
+              s = re.sub(r"minSdkVersion\s+[^\n]+", "minSdkVersion 24", s)
+              s = re.sub(r"minSdk\s+[^\n]+", "minSdk 24", s)
               s = s.replace("JavaVersion.VERSION_11", "JavaVersion.VERSION_17")
               s = s.replace("JavaVersion.VERSION_1_8", "JavaVersion.VERSION_17")
               if "coreLibraryDesugaringEnabled" not in s:
@@ -426,8 +423,10 @@ jobs:
           }
           KOTLIN
 
-      - name: 安裝套件
-        run: flutter pub get
+      - name: 安裝套件（補上程式碼有 import 但沒宣告的套件）
+        run: |
+          flutter pub add cross_file google_mlkit_commons
+          flutter pub get
 
       - name: 檢查 Dart 程式
         run: |
@@ -458,3 +457,13 @@ jobs:
         with:
           name: WakeAlarm-Android-APK
           path: build/app/outputs/flutter-apk/app-release.apk
+
+      - name: 上傳建置紀錄（失敗時也會上傳）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            build.log
+            analyze.log
+          if-no-files-found: ignore
