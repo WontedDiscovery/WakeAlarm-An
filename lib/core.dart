@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_timezone/flutter_timezone.dart';
@@ -8,6 +9,7 @@ import 'package:timezone/data/latest.dart' as tz;
 import 'package:timezone/timezone.dart' as tz;
 
 import 'alarm_kit.dart';
+import 'guard.dart';
 
 const windowMinutes = 3; // 響鈴後的挑戰時限
 const scheduleDays = 7; // 預先排程的天數
@@ -393,19 +395,21 @@ Future<void> _scheduleNotifications(Store store, List<Alarm> alarms, DateTime no
   }
   rings.sort((x, y) => x.$1.compareTo(y.$1));
 
-  final jobs = <(DateTime, int, String, Ringtone)>[];
+  final jobs = <(DateTime, int, String, Ringtone, DateTime)>[];
   // 1) 主通知：還沒響的，最多 maxPending 則
   for (final (ring, a, day) in rings) {
     if (!ring.isAfter(now) || jobs.length >= maxPending) continue;
-    jobs.add((ring, _ringNoticeId(a, day, 0), _firstBody(a), a.ringtone));
+    jobs.add((ring, _ringNoticeId(a, day, 0), _firstBody(a), a.ringtone, ring.add(const Duration(minutes: windowMinutes))));
   }
   // 2) 重複通知：剩下的額度依時間順序補；同一次響鈴要補完才補，不會只補一半
   var left = maxPending - jobs.length;
   for (final (ring, a, day) in rings) {
-    final again = <(DateTime, int, String, Ringtone)>[];
+    final again = <(DateTime, int, String, Ringtone, DateTime)>[];
     for (var r = 1; r <= maxRepeats; r++) {
       final at = ring.add(Duration(seconds: r * repeatGapSeconds));
-      if (at.isAfter(now)) again.add((at, _ringNoticeId(a, day, r), _againBody(a), a.ringtone));
+      if (at.isAfter(now)) {
+        again.add((at, _ringNoticeId(a, day, r), _againBody(a), a.ringtone, ring.add(const Duration(minutes: windowMinutes))));
+      }
     }
     if (again.isEmpty || again.length > left) continue;
     jobs.addAll(again);
@@ -413,7 +417,15 @@ Future<void> _scheduleNotifications(Store store, List<Alarm> alarms, DateTime no
   }
 
   jobs.sort((x, y) => x.$1.compareTo(y.$1));
-  for (final (time, id, body, tone) in jobs) {
+  // Android：改用原生鬧鐘，時間到直接響自訂鈴聲、自動打開挑戰畫面
+  if (Platform.isAndroid) {
+    await AppGuard.cancelAllNative();
+    for (final (time, id, body, tone, end) in jobs) {
+      await AppGuard.scheduleNative(id: id, at: time, end: end, body: body, scream: tone == Ringtone.scream);
+    }
+    return;
+  }
+  for (final (time, id, body, tone, _) in jobs) {
     await _plugin.zonedSchedule(
       id: id,
       title: '醒動鬧鐘',
@@ -447,6 +459,7 @@ int _ringNoticeId(Alarm a, DateTime day, int r) {
 Future<void> cancelRingRepeats(Alarm a, DateTime day) async {
   for (var r = 0; r <= maxRepeats; r++) {
     await _plugin.cancel(id: _ringNoticeId(a, day, r));
+    await AppGuard.cancelNative(_ringNoticeId(a, day, r));
   }
 }
 
